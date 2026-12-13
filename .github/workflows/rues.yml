@@ -1,0 +1,294 @@
+name: Rues
+
+# Les rues d'Europe de l'Ouest, découpées en archives. Voir le README.
+#
+# Une fois par mois : les rues d'un quartier ne changent pas d'une semaine à
+# l'autre, et l'app sert de toute façon une tuile de moins de trois mois avant
+# de la rafraîchir elle-même.
+#
+# Les zones à fabriquer sont décrites dans `zones.json`, une par pays ou région.
+# Chacune porte son emprise et la liste des extraits qui la couvrent — **ses
+# voisins compris**, sans quoi les tuiles du bord n'auraient que la moitié de
+# leurs rues. Les tuiles se rangent toutes dans la même grille mondiale : deux
+# zones voisines ne se marchent pas dessus, et on peut en ajouter une sans
+# refaire les autres.
+#
+# **Par lots, en parallèle.** D'un seul tenant, la fabrication complète n'a jamais
+# abouti : le 2 novembre 2026, les téléchargements seuls ont pris 5 h 20 des six
+# heures que GitHub accorde. `lot`, dans `zones.json`, réunit les zones qui
+# partagent leurs extraits ; chaque lot a sa machine et ses six heures, et une
+# dernière étape assemble et publie. Un lot en échec ne bloque pas les autres :
+# ses rues restent celles du mois d'avant.
+on:
+  schedule:
+    - cron: '0 3 2 * *'
+  workflow_dispatch:
+    inputs:
+      zones:
+        description: "Zones à fabriquer, séparées par des virgules. Vide = toutes."
+        required: false
+        default: ''
+
+concurrency: rues
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lots: ${{ steps.plan.outputs.lots }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - id: plan
+        env:
+          ZONES: ${{ inputs.zones }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover scripts
+          lots="$(python3 scripts/plan.py lots "$ZONES")"
+          echo "$lots"
+          echo "lots=$lots" >> "$GITHUB_OUTPUT"
+
+  fabrication:
+    needs: plan
+    name: ${{ matrix.lot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.lots) }}
+    env:
+      # Le chevauchement des bandes de découpage : une tuile ne doit jamais
+      # tomber sur une couture.
+      OVERLAP: 0.15
+      ZONES: ${{ matrix.zones }}
+      LOT: ${{ matrix.lot }}
+
+    steps:
+      # Sans les archives publiées, cinq gigaoctets dont on n'a pas besoin ici.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Outils
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          pip install --quiet osmium
+          # Le disque de travail : le dépôt vit sur une partition de 14 Go, trop
+          # juste pour une dizaine d'extraits nationaux.
+          sudo mkdir -p /mnt/rues/sources /mnt/rues/tuiles
+          sudo chown -R "$USER" /mnt/rues
+          df -h / /mnt | tail -2
+
+      - name: Extraits OpenStreetMap
+        run: |
+          set -euo pipefail
+          cd /mnt/rues
+          python "$GITHUB_WORKSPACE/scripts/plan.py" sources "$ZONES" > sources.txt
+          wc -l < sources.txt
+
+          # Reprise et nouvelles tentatives : le 3 décembre 2026, une coupure au
+          # milieu de l'Espagne (1,4 Go manquants) a jeté quatre heures de
+          # téléchargements. Relancé par la boucle, `-C -` repart de ce qui est
+          # déjà là. La somme de contrôle vérifie l'ensemble : Geofabrik refait
+          # ses extraits chaque jour, et une reprise peut tomber sur le suivant.
+          telecharger() {
+            local url="$1" fichier="$2" essai somme
+            for essai in 1 2 3 4 5 6 7 8; do
+              if curl -sSfL -C - -o "$fichier" "$url"; then
+                somme="$(curl -sSfL --retry 5 --retry-all-errors "$url.md5" | cut -d' ' -f1)"
+                [ "$(md5sum "$fichier" | cut -d' ' -f1)" = "$somme" ] && return 0
+                echo "somme de contrôle fausse, on recommence"
+                rm -f "$fichier"
+              fi
+              sleep $((essai * 20))
+            done
+            return 1
+          }
+
+          while read -r zone; do
+            nom="$(echo "$zone" | tr '/' '-')"
+            echo "::group::$zone"
+            telecharger "https://download.geofabrik.de/${zone}-latest.osm.pbf" "sources/$nom.osm.pbf"
+            ls -lh "sources/$nom.osm.pbf"
+            echo "::endgroup::"
+          done < sources.txt
+          df -h /mnt | tail -1
+
+      - name: Découpage en tuiles
+        run: |
+          set -euo pipefail
+          cd /mnt/rues
+
+          python "$GITHUB_WORKSPACE/scripts/plan.py" zones "$ZONES" > plan.txt
+          cat plan.txt
+
+          while IFS=$'\t' read -r nom bbox bandes sources; do
+            echo "::group::$nom"
+            rm -f part-*.osm.pbf zone.osm.pbf
+
+            # Les extraits, coupés à l'emprise de la zone et fusionnés. Les
+            # objets présents des deux côtés d'une frontière ne sont gardés
+            # qu'une fois.
+            n=0
+            for s in $sources; do
+              n=$((n + 1))
+              osmium extract --bbox "$bbox" --set-bounds --overwrite \
+                -o "part-$n.osm.pbf" "sources/$s.osm.pbf"
+            done
+            osmium merge --overwrite -o zone.osm.pbf part-*.osm.pbf
+            rm -f part-*.osm.pbf
+            ls -lh zone.osm.pbf
+
+            # La sélection : le rectangle de la zone. Les tuiles de la mer sont
+            # gardées comme les autres — rien au-delà ne manque.
+            python - "$bbox" > zone.poly <<'PY'
+          import sys
+          w, s, e, n = (float(v) for v in sys.argv[1].split(','))
+          print("zone")
+          print("1")
+          for lon, lat in ((w, s), (e, s), (e, n), (w, n), (w, s)):
+              print(f"   {lon:.7E}   {lat:.7E}")
+          print("END")
+          print("END")
+          PY
+
+            IFS=, read -r W S E N <<< "$bbox"
+            python - "$S" "$N" "$bandes" "$OVERLAP" > bandes.txt <<'PY'
+          import sys
+          s, n, bandes, overlap = float(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+          pas = (n - s) / bandes
+          for k in range(bandes):
+              print(f"{max(s, s + k * pas - overlap):.4f} {min(n, s + (k + 1) * pas + overlap):.4f}")
+          PY
+
+            k=0
+            while read -r bs bn; do
+              k=$((k + 1))
+              echo "bande $k : $bs → $bn"
+              osmium extract --bbox "$W,$bs,$E,$bn" --set-bounds --overwrite -o bande.osm.pbf zone.osm.pbf
+              # `--source-bbox=` et non `--source-bbox ` : une longitude négative
+              # commence par un tiret, et serait prise pour une option.
+              python "$GITHUB_WORKSPACE/scripts/region_tiles.py" \
+                bande.osm.pbf zone.poly tuiles --name "$nom $k" --source-bbox="$W,$bs,$E,$bn"
+              rm -f bande.osm.pbf
+            done < bandes.txt
+
+            rm -f zone.osm.pbf tuiles/index.json
+            echo "$(ls tuiles | wc -l) tuiles au total"
+            echo "::endgroup::"
+          done < plan.txt
+
+          du -sh tuiles
+
+      - name: Archives
+        run: |
+          set -euo pipefail
+          cd /mnt/rues
+          rm -rf sources
+          # Sous le nom du lot : téléchargés ensemble, deux lots qui ont le même
+          # bloc ne s'écrasent pas.
+          python "$GITHUB_WORKSPACE/scripts/pack_tiles.py" tuiles "packs/$LOT" --name "$LOT"
+          du -sh packs
+          # Sans `|| true`, `head` ferme le tuyau, `ls` s'en plaint, et
+          # `pipefail` jette des heures de fabrication pour un aperçu.
+          ls -lh "packs/$LOT" | head -5 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lot-${{ matrix.lot }}
+          path: /mnt/rues/packs
+          if-no-files-found: error
+          retention-days: 3
+          # Les tuiles sont déjà compressées.
+          compression-level: 0
+
+  publication:
+    needs: [plan, fabrication]
+    # Même si un lot a échoué : les autres sont bons à prendre.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ZONES: ${{ inputs.zones }}
+    steps:
+      # `main` et non le commit du lancement : on complète ce qui est publié au
+      # moment d'assembler.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lot-*
+          path: ${{ runner.temp }}/lots
+          merge-multiple: true
+
+      - name: Assemblage
+        run: |
+          set -euo pipefail
+          python scripts/fusionner.py "$RUNNER_TEMP/packs" packs "$RUNNER_TEMP"/lots/*/
+          rm -rf packs "$RUNNER_TEMP/lots"
+          mv "$RUNNER_TEMP/packs" packs
+          du -sh packs
+
+      - name: Publication
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Une zone refaite seule s'ajoute à l'historique : seules ses archives
+          # voyagent. La fabrication complète repart d'une branche neuve, sinon
+          # l'historique garderait chaque mois des gigaoctets que personne ne
+          # relira.
+          if [ -n "$ZONES" ]; then
+            git checkout -q -B publication
+          else
+            git checkout --orphan publication
+            git reset -q
+          fi
+
+          # Les outils d'abord, les archives ensuite et **par lots** : GitHub
+          # refuse une poussée de plus de deux gigaoctets. Chaque lot est un
+          # envoi de quelques centaines de mégaoctets, ce qui repart aussi plus
+          # facilement après une coupure.
+          #
+          # **Rien à valider n'est pas une erreur.** En ajoutant une zone, on
+          # repart de ce qui est publié : les outils n'ont pas bougé, et la
+          # plupart des lots ne contiennent que des archives déjà en place.
+          # `git commit` sort alors en échec, et le travail de deux heures
+          # partait à la poubelle au tout dernier pas.
+          jour="$(date -u +%Y-%m-%d)"
+          valider() { git diff --cached --quiet || git commit -q -m "$1"; }
+
+          git add -A -- . ':!packs'
+          valider "Outils du $jour"
+          git push -q -f origin publication
+
+          ls packs > /tmp/archives.txt
+          split -l 50 /tmp/archives.txt /tmp/lot-
+          for lot in /tmp/lot-*; do
+            while read -r nom; do git add "packs/$nom"; done < "$lot"
+            valider "Rues du $jour ($(basename "$lot"))"
+            git push -q origin publication
+          done
+
+          git push -f origin publication:main
+          du -sh packs
+          echo "$(ls packs | wc -l) fichiers publiés au total"
